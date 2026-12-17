@@ -24,7 +24,8 @@ from . import chunking, privacy, sources, store
 
 ROOT = Path(__file__).resolve().parent.parent
 BATCH = 16
-QUICK = ["ioBroker/ioBroker.javascript", "ioBroker/adapter-core", "ioBroker/ioBroker", "ioBroker/create-adapter"]
+QUICK = ["ioBroker/ioBroker.javascript", "ioBroker/adapter-core", "ioBroker/ioBroker", "ioBroker/create-adapter",
+         "ioBroker/ioBroker.example"]
 
 
 def chunk_key(heading: str, text: str) -> str:
@@ -103,18 +104,25 @@ def collect(config: dict, repos_dir: Path, to_sync: set[str] | None, only: list[
 def write_chunks(config: dict, repos_dir: Path, staging: Path, to_sync, only, limit: int | None) -> int:
     con = store.create(staging / "chunks.db")
     terms = privacy.load_terms(ROOT / "privacy.local.txt")
-    count, blocked, seen = 0, 0, set()
+    count, blocked = 0, 0
+    seen: dict[int, tuple[int, str]] = {}
     for f, heading, body in collect(config, repos_dir, to_sync, only):
         if privacy.find_hits(body, terms):
             blocked += 1
             continue
         fingerprint = hash((f.language, body))
         if fingerprint in seen:
+            # The first copy is kept. A developer source that repeats it (e.g. the jsonConfig README that
+            # ioBroker.docs also has) must still reach the developer search, so the kept copy takes its topic.
+            first, topic = seen[fingerprint]
+            if f.topic == "dev" and topic != "dev":
+                con.execute("UPDATE chunks SET topic = 'dev' WHERE id = ?", (first,))
+                seen[fingerprint] = (first, "dev")
             continue
-        seen.add(fingerprint)
         count += 1
-        con.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?)",
-                    (count, f.repo, f.path, f.commit, f.license, f.language, f.kind, heading, body))
+        seen[fingerprint] = (count, f.topic)
+        con.execute(f"INSERT INTO chunks({store.COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (count, f.repo, f.path, f.commit, f.license, f.language, f.kind, heading, body, f.topic))
         if limit and count >= limit:
             break
     con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')")
@@ -211,6 +219,18 @@ def switch(index_dir: Path, staging: Path) -> None:
     staging.rename(live)
 
 
+def staged_chunks(staging: Path) -> int:
+    """Number of chunks in an unfinished staging build, 0 if there is none or its chunks were never written."""
+    try:
+        con = sqlite3.connect(f"file:{staging / 'chunks.db'}?mode=ro", uri=True)
+        try:
+            return con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-sync", action="store_true", help="use the checkouts as they are")
@@ -227,9 +247,12 @@ def main() -> None:
     config = sources.load_config(ROOT / "sources.json")
     index_dir = ROOT / "index"
     staging, live = index_dir / "staging", index_dir / "live"
-    if args.resume:
-        count = sqlite3.connect(staging / "chunks.db").execute("SELECT count(*) FROM chunks").fetchone()[0]
-    else:
+    count = staged_chunks(staging) if args.resume else 0
+    if args.resume and not count:
+        # write_chunks commits once at its end: a build that failed there leaves a staging index without chunks.
+        # Resuming it would "embed" nothing and test an empty index.
+        print("nothing to resume: the staging index has no chunks, building it again", flush=True)
+    if not count:
         previous_commits = {} if args.full else indexed_commits(live)
         if args.skip_sync:
             to_sync: set[str] | None = set()

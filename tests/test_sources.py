@@ -140,11 +140,14 @@ def test_adapterref_duplicate_only_for_indexed_adapters_and_english():
 
 def test_adapter_name_and_penalty_for_adapter_repositories(monkeypatch):
     monkeypatch.setattr(search, "CORE_BOOST", 2.0)
+    monkeypatch.setattr(search, "ADAPTER_PENALTY", 5.0)
     assert sources.adapter_name("TA2k/ioBroker.Shelly") == "shelly" and sources.adapter_name("ioBroker/adapter-core") is None
     assert search.adapter_of("TA2k/ioBroker.shelly", "README.md") == "shelly"
-    assert search.core_penalty("Wie richte ich Backups ein?", "doc", "README.md", "TA2k/ioBroker.shelly") == 2.0
+    assert search.core_penalty("Wie richte ich Backups ein?", "doc", "README.md", "TA2k/ioBroker.shelly") == 5.0
     assert search.core_penalty("Shelly per MQTT binden", "doc", "README.md", "TA2k/ioBroker.shelly") == 0.0
-    assert search.core_penalty("Wie richte ich Backups ein?", "doc", "README.md", "ioBroker/ioBroker.javascript") == 2.0
+    q, js = "Wie richte ich Backups ein?", "ioBroker/ioBroker.javascript"
+    assert search.core_penalty(q, "doc", "README.md", js) == 5.0
+    assert search.core_penalty(q, "doc", "README.md", js, core=frozenset({"javascript"})) == 2.0   # a core adapter
 
 
 def git(repo: Path, *args: str) -> str:
@@ -252,7 +255,8 @@ def fill(staging: Path, rows: list[tuple[str, str]]) -> int:
     from iobroker_rag import store
     con = store.create(staging / "chunks.db")
     for n, (heading, text) in enumerate(rows, 1):
-        con.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?)", (n, "r", "p", "c", "MIT", "en", "doc", heading, text))
+        con.execute("INSERT INTO chunks(id, repo, path, commit_sha, license, language, kind, heading, text) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)", (n, "r", "p", "c", "MIT", "en", "doc", heading, text))
     con.commit()
     con.close()
     return len(rows)
@@ -280,3 +284,31 @@ def test_incremental_embedding_reuses_unchanged_chunks(tmp_path, monkeypatch):
     other = tmp_path / "other"
     other.mkdir()
     assert build.embed_all(other, fill(other, [("A", "alpha")]), build.Previous(live))["reused"] == 0
+
+
+def test_resume_needs_written_chunks(tmp_path):
+    """A build that failed in write_chunks leaves chunks.db without chunks: nothing to resume (empty index test)."""
+    import sqlite3
+
+    from iobroker_rag import store
+    assert build.staged_chunks(tmp_path / "missing") == 0
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    con = sqlite3.connect(staging / "chunks.db")
+    con.executescript(store.SCHEMA)
+    con.commit()
+    assert build.staged_chunks(staging) == 0
+    con.execute("INSERT INTO chunks (id, repo, path, heading, text) VALUES (1, 'o/r', 'a.md', 'h', 't')")
+    con.commit()
+    con.close()
+    assert build.staged_chunks(staging) == 1
+
+
+def test_simple_api_has_no_docs_folder():
+    """ioBroker.simple-api has no docs/ folder, and a missing include path stops the build (sources.iter_files).
+    tools/check_sources.py finds such paths; this keeps the one already found from coming back."""
+    import json
+    from pathlib import Path
+    entries = json.loads((Path(__file__).resolve().parent.parent / "sources.json").read_text(encoding="utf-8"))["repos"]
+    simple_api = next(e for e in entries if e["repo"] == "ioBroker/ioBroker.simple-api")
+    assert simple_api["include"] == ["README.md"]
